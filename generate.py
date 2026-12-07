@@ -606,6 +606,8 @@ public class MainActivity extends Activity {
     static final int REQ_NOTIF = 3;
     static final int REQ_CAM = 4;
     static final int REQ_PICK = 5;
+    static final int REQ_SYNC_NEW = 6;
+    static final int REQ_SYNC_OPEN = 7;
     static volatile boolean foreground = false;
     private Uri camUri;
 
@@ -780,6 +782,28 @@ public class MainActivity extends Activity {
                     // 消せなくても問題ない
                 }
             }
+        } else if (req == REQ_SYNC_NEW || req == REQ_SYNC_OPEN) {
+            // 同期に使う、Googleドライブ上のファイル。次回以降も使えるように、許可を覚えておく
+            if (res == RESULT_OK && data != null && data.getData() != null) {
+                Uri u = data.getData();
+                try {
+                    getContentResolver().takePersistableUriPermission(u,
+                            Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+                } catch (Exception e) {
+                    // 覚えられないファイルでも、今回の起動中は使える
+                }
+                String name = "同期ファイル";
+                try (android.database.Cursor c = getContentResolver().query(u, null, null, null, null)) {
+                    if (c != null && c.moveToFirst()) {
+                        int ix = c.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME);
+                        if (ix >= 0 && c.getString(ix) != null) name = c.getString(ix);
+                    }
+                } catch (Exception e) {
+                    // 名前が取れなくても続ける
+                }
+                W.p(this).edit().putString("syncUri", u.toString()).putString("syncName", name).apply();
+                js("window.__syncPicked&&window.__syncPicked(" + JSONObject.quote(name) + ")");
+            }
         } else if (req == REQ_PICK) {
             if (res == RESULT_OK && data != null) {
                 java.util.ArrayList<Uri> us = new java.util.ArrayList<>();
@@ -949,6 +973,89 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void saveBackup(final String name, final String json) {
             startSave(name, "application/json", json);
+        }
+
+        // ---- Googleドライブのファイルで、他の端末と同期する ----
+        @JavascriptInterface
+        public void syncPick(final String mode) {
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        boolean create = "new".equals(mode);
+                        Intent i = new Intent(create ? Intent.ACTION_CREATE_DOCUMENT : Intent.ACTION_OPEN_DOCUMENT);
+                        i.addCategory(Intent.CATEGORY_OPENABLE);
+                        i.setType(create ? "application/json" : "*/*");
+                        if (create) i.putExtra(Intent.EXTRA_TITLE, "ConTodo-sync.json");
+                        i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                                | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+                        startActivityForResult(i, create ? REQ_SYNC_NEW : REQ_SYNC_OPEN);
+                    } catch (Exception e) {
+                        Toast.makeText(MainActivity.this, "ファイルを選ぶ画面を開けませんでした", Toast.LENGTH_LONG).show();
+                    }
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void syncRead(final int id) {
+            new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    boolean ok = false;
+                    String out;
+                    try {
+                        String s = W.p(MainActivity.this).getString("syncUri", "");
+                        if (s.isEmpty()) throw new Exception("同期するファイルが選ばれていません");
+                        java.io.InputStream in = getContentResolver().openInputStream(Uri.parse(s));
+                        if (in == null) throw new Exception("ファイルを開けませんでした");
+                        java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
+                        byte[] buf = new byte[8192];
+                        int n;
+                        while ((n = in.read(buf)) > 0) bo.write(buf, 0, n);
+                        in.close();
+                        out = new String(bo.toByteArray(), StandardCharsets.UTF_8);
+                        ok = true;
+                    } catch (Exception e) {
+                        out = String.valueOf(e.getMessage());
+                    }
+                    js("window.__syncDone&&window.__syncDone(" + id + "," + ok + "," + JSONObject.quote(out) + ")");
+                }
+            }).start();
+        }
+
+        @JavascriptInterface
+        public void syncWrite(final int id, final String text) {
+            new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    boolean ok = false;
+                    String out = "";
+                    try {
+                        String s = W.p(MainActivity.this).getString("syncUri", "");
+                        if (s.isEmpty()) throw new Exception("同期するファイルが選ばれていません");
+                        Uri u = Uri.parse(s);
+                        OutputStream o;
+                        try {
+                            o = getContentResolver().openOutputStream(u, "wt");   // 中身を置き換える
+                        } catch (Exception e) {
+                            o = getContentResolver().openOutputStream(u, "w");
+                        }
+                        if (o == null) throw new Exception("ファイルに書けませんでした");
+                        o.write(text.getBytes(StandardCharsets.UTF_8));
+                        o.close();
+                        ok = true;
+                    } catch (Exception e) {
+                        out = String.valueOf(e.getMessage());
+                    }
+                    js("window.__syncDone&&window.__syncDone(" + id + "," + ok + "," + JSONObject.quote(out) + ")");
+                }
+            }).start();
+        }
+
+        @JavascriptInterface
+        public void syncClear() {
+            W.p(MainActivity.this).edit().remove("syncUri").remove("syncName").apply();
         }
 
         // 診断用：読み取りデータを端末のクリップボードにコピーする（チャットに貼り付けて送れる）
