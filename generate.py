@@ -613,12 +613,28 @@ public class MainActivity extends Activity {
     private WebView web;
     private ValueCallback<Uri[]> chooser;
     private String pendingContent;
+    private long lastCacheTry = 0;
+
+    // タブレットかどうか。設定値（smallestScreenWidthDp）はシステムバーの分だけ小さく出て、
+    // 8インチ級のタブレットがスマホ扱いになるため、画面そのものの大きさで判断する
+    private boolean isTablet() {
+        try {
+            android.util.DisplayMetrics m = new android.util.DisplayMetrics();
+            getWindowManager().getDefaultDisplay().getRealMetrics(m);
+            float minDp = Math.min(m.widthPixels, m.heightPixels) / m.density;
+            double wi = m.widthPixels / (double) m.xdpi, hi = m.heightPixels / (double) m.ydpi;
+            double diag = Math.sqrt(wi * wi + hi * hi);
+            return minDp >= 500 || diag >= 7.0;
+        } catch (Exception e) {
+            return getResources().getConfiguration().smallestScreenWidthDp >= 600;
+        }
+    }
 
     @Override
     protected void onCreate(Bundle b) {
         super.onCreate(b);
-        // スマホは縦向き固定。タブレット（幅600dp以上）は向きを固定せず、画面いっぱいに使う
-        if (getResources().getConfiguration().smallestScreenWidthDp < 600) setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
+        // スマホは縦向き固定。タブレットは向きを固定せず、画面いっぱいに使う
+        if (!isTablet()) setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
         int bar = W.parse(W.p(this).getString("bar", ""), 0xFFF5F6F5);
         web = new WebView(this);
         web.setBackgroundColor(bar);
@@ -650,6 +666,33 @@ public class MainActivity extends Activity {
                     // 開けるアプリがなければ何もしない
                 }
                 return true;
+            }
+
+            // 電波がないとき：まず端末に残っている版で開き直し、それも無ければ案内を出す
+            @Override
+            public void onReceivedError(WebView v, WebResourceRequest r, android.webkit.WebResourceError err) {
+                if (!r.isForMainFrame()) return;
+                String url = r.getUrl().toString();
+                long now = System.currentTimeMillis();
+                if (now - lastCacheTry > 10000) {
+                    lastCacheTry = now;
+                    v.getSettings().setCacheMode(WebSettings.LOAD_CACHE_ELSE_NETWORK);
+                    v.loadUrl(url);
+                    return;
+                }
+                v.loadDataWithBaseURL(null,
+                        "<html><head><meta name='viewport' content='width=device-width,initial-scale=1'></head>"
+                        + "<body style='font-family:sans-serif;padding:40px 28px;color:#333;background:#f5f6f5;line-height:1.8'>"
+                        + "<h3 style='font-weight:500'>オフラインです</h3>"
+                        + "<p>一度インターネットにつながった状態で開くと、次からは電波がなくても使えます。</p>"
+                        + "<p><a href='" + BASE + "' style='color:#5a4a6e'>もう一度読み込む</a></p></body></html>",
+                        "text/html", "utf-8", null);
+            }
+
+            @Override
+            public void onPageFinished(WebView v, String url) {
+                // 次の読み込みはいつもどおりネットを先に見る（更新を受け取るため）
+                v.getSettings().setCacheMode(WebSettings.LOAD_DEFAULT);
             }
         });
         web.setWebChromeClient(new WebChromeClient() {
