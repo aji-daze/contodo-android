@@ -1371,6 +1371,7 @@ public class CalendarWidget extends AppWidgetProvider {
                 int shiftColor = 0;
                 int shiftCount = 0;
                 int eventCount = 0;
+                int eventColor = 0;   // 予定に色が付いていれば、点をその色にする
                 JSONArray dl = info != null ? info.optJSONArray("l") : null;
                 if (dl != null) {
                     for (int k = 0; k < dl.length(); k++) {
@@ -1385,6 +1386,8 @@ public class CalendarWidget extends AppWidgetProvider {
                             }
                         } else {
                             eventCount++;
+                            String ec = it.optString(3, "");
+                            if (eventColor == 0 && ec.length() > 0) eventColor = W.parse(ec, ink2);
                         }
                     }
                 }
@@ -1397,9 +1400,9 @@ public class CalendarWidget extends AppWidgetProvider {
                     sb.append(shiftLabel).append(shiftCount > 1 ? "+" : "");
                     sb.setSpan(new StyleSpan(Typeface.BOLD), a, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
                     sb.setSpan(new ForegroundColorSpan(isToday ? bg : ink), a, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-                    if (eventCount > 0) dot(sb, isToday ? bg : ink2);
+                    if (eventCount > 0) dot(sb, isToday ? bg : (eventColor != 0 ? eventColor : ink2));
                 } else if (eventCount > 0) {
-                    dot(sb, isToday ? bg : ink2);
+                    dot(sb, isToday ? bg : (eventColor != 0 ? eventColor : ink2));
                 } else {
                     sb.append(" ");
                 }
@@ -1438,7 +1441,9 @@ public class CalendarWidget extends AppWidgetProvider {
                 if (it == null) continue;
                 int a = list.length();
                 list.append("● ");
-                list.setSpan(new ForegroundColorSpan(W.parse(it.optString(2, ""), ink2)), a, a + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                String lc = it.optString(2, "");
+                if (lc.length() == 0) lc = it.optString(3, "");
+                list.setSpan(new ForegroundColorSpan(W.parse(lc, ink2)), a, a + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
                 list.append(it.optString(0)).append("  ").append(it.optString(1));
                 if (k < n - 1) list.append("\n");
             }
