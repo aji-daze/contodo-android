@@ -1981,7 +1981,7 @@ public class DayWidget extends AppWidgetProvider {
         // 隠れている次の予定があれば、下に1行あける
         int[] r = range(timed, nowMin, hDp - top - 8);
         Item later = later(timed, r[1] * 60);
-        float bottom = hDp - 2;
+        float bottom = hDp - 6;
         if (later != null) {
             bottom = hDp - 18;
             r = range(timed, nowMin, bottom - top - 8);
@@ -1997,7 +1997,6 @@ public class DayWidget extends AppWidgetProvider {
             float y = y0 + (h - r[0]) * hour;
             p.setColor(line);
             cv.drawRect(left, y - .5f, right, y + .5f, p);
-            if (h == r[1]) break;
             tp.setTextAlign(Paint.Align.RIGHT);
             tp.setTypeface(Typeface.DEFAULT);
             tp.setTextSize(10);
@@ -2006,8 +2005,9 @@ public class DayWidget extends AppWidgetProvider {
             tp.setTextAlign(Paint.Align.LEFT);
         }
 
+        float nowY = nowMin >= from && nowMin <= to ? y0 + (nowMin - from) / 60f * hour : -100;
         cv.save();
-        cv.clipRect(left - 5, y0 - 5, right, bottom + .5f);
+        cv.clipRect(left, y0, right, bottom);
         for (Item it : timed) {
             if (it.e <= from || it.s >= to) continue;
             float a = y0 + (Math.max(it.s, from) - from) / 60f * hour;
@@ -2016,9 +2016,12 @@ public class DayWidget extends AppWidgetProvider {
             float w = (right - left) / it.n;
             float x = left + w * it.col + 1;
             int col = W.parse(it.color, accent);
-            RectF box = new RectF(x, a, x + w - 2, b);
+            // 出している時間帯の外まで続く予定は、端を丸めずに切る
+            RectF box = new RectF(x, it.s < from ? a - 8 : a, x + w - 2, it.e > to ? b + 9 : b);
             block(cv, p, box, mix(col, bg, .26f), col);
             float tx = box.left + 8, tw = box.width() - 11;
+            // 「いま」の線が題名に重なるときは、題名を線の下へずらす
+            if (nowY > a - 2 && nowY < a + 30 && b - nowY >= 32) a = nowY + 1;
             if (b - a >= 30) {
                 text(cv, tp, it.title, tx, a + 14, tw, 12, ink, medium);
                 text(cv, tp, it.sub, tx, a + 27, tw, 10, ink2, Typeface.DEFAULT);
@@ -2029,13 +2032,12 @@ public class DayWidget extends AppWidgetProvider {
                 if (tw - used > 40) text(cv, tp, it.sub, tx + used + 6, base, tw - used - 6, 10, ink2, Typeface.DEFAULT);
             }
         }
-        if (nowMin >= from && nowMin <= to) {
-            float y = y0 + (nowMin - from) / 60f * hour;
-            p.setColor(NOW);
-            cv.drawRect(left, y - 1, right, y + 1, p);
-            cv.drawCircle(left, y, 4, p);
-        }
         cv.restore();
+        if (nowY >= 0) {
+            p.setColor(NOW);
+            cv.drawRect(left, nowY - 1, right, nowY + 1, p);
+            cv.drawCircle(left, nowY, 4, p);
+        }
 
         if (later != null) {
             int more = 0;
