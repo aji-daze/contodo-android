@@ -172,6 +172,18 @@ w("app/src/main/AndroidManifest.xml", r"""<?xml version="1.0" encoding="utf-8"?>
         </receiver>
 
         <receiver
+            android:name=".DayWidget"
+            android:exported="true"
+            android:label="ConTodo 今日の時間割">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/day_widget_info" />
+        </receiver>
+
+        <receiver
             android:name=".TimelineWidget"
             android:exported="true"
             android:label="ConTodo 今日の流れ">
@@ -379,6 +391,8 @@ final class Widgets {
             if (cal.length > 0) CalendarWidget.render(c, m, cal);
             int[] pomo = m.getAppWidgetIds(new ComponentName(c, PomodoroWidget.class));
             if (pomo.length > 0) PomodoroWidget.render(c, m, pomo);
+            int[] day = m.getAppWidgetIds(new ComponentName(c, DayWidget.class));
+            if (day.length > 0) DayWidget.render(c, m, day);
             int[] tl = m.getAppWidgetIds(new ComponentName(c, TimelineWidget.class));
             if (tl.length > 0) TimelineWidget.render(c, m, tl);
             int[] tasks = m.getAppWidgetIds(new ComponentName(c, TasksWidget.class));
@@ -1676,6 +1690,394 @@ final class Card {
 }
 """)
 
+w(PKG_DIR + "/DayWidget.java", r"""package app.contodo;
+
+import android.app.AlarmManager;
+import android.app.PendingIntent;
+import android.appwidget.AppWidgetManager;
+import android.appwidget.AppWidgetProvider;
+import android.content.ComponentName;
+import android.content.Context;
+import android.content.Intent;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.RectF;
+import android.graphics.Typeface;
+import android.os.Build;
+import android.os.Bundle;
+import android.text.TextPaint;
+import android.text.TextUtils;
+import android.widget.RemoteViews;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.util.ArrayList;
+import java.util.Calendar;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.List;
+
+// 今日の時間割：カレンダーの時間割（3日・週）の、今日の列だけを描く。
+// 時間の軸は画像として描き、ウィジェットの大きさに合わせて、出す時間帯を自動で決める。
+public class DayWidget extends AppWidgetProvider {
+    static final String ACT_TICK = "app.contodo.DAY_TICK";
+    private static final int PAD = 12;      // layout の余白（dp）
+    private static final int HEAD = 28;     // 見出しの高さ（dp）
+    private static final int NOW = 0xFFE5484D;
+
+    static final class Item {
+        int s, e, col, n;
+        String title, sub, color;
+    }
+
+    @Override
+    public void onUpdate(Context c, AppWidgetManager m, int[] ids) {
+        render(c, m, ids);
+    }
+
+    @Override
+    public void onAppWidgetOptionsChanged(Context c, AppWidgetManager m, int id, Bundle o) {
+        render(c, m, new int[]{id});
+    }
+
+    @Override
+    public void onDisabled(Context c) {
+        AlarmManager am = (AlarmManager) c.getSystemService(Context.ALARM_SERVICE);
+        if (am != null) am.cancel(tick(c));
+    }
+
+    @Override
+    public void onReceive(Context c, Intent i) {
+        if (ACT_TICK.equals(i.getAction())) {
+            AppWidgetManager m = AppWidgetManager.getInstance(c);
+            render(c, m, m.getAppWidgetIds(new ComponentName(c, DayWidget.class)));
+            return;
+        }
+        super.onReceive(c, i);
+    }
+
+    static void render(Context c, AppWidgetManager m, int[] ids) {
+        if (ids == null || ids.length == 0) return;
+        JSONObject snap = W.snap(c);
+        Calendar now = Calendar.getInstance();
+        for (int id : ids) {
+            try {
+                Bundle o = m.getAppWidgetOptions(id);
+                int minW = o.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH, 0);
+                int maxW = o.getInt(AppWidgetManager.OPTION_APPWIDGET_MAX_WIDTH, 0);
+                int minH = o.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT, 0);
+                int maxH = o.getInt(AppWidgetManager.OPTION_APPWIDGET_MAX_HEIGHT, 0);
+                if (minW <= 0) minW = 250;
+                if (maxW <= 0) maxW = minW;
+                if (maxH <= 0) maxH = minH > 0 ? minH : 300;
+                if (minH <= 0) minH = maxH;
+                // 縦向き＝幅は最小・高さは最大、横向き＝幅は最大・高さは最小
+                RemoteViews port = build(c, snap, now, minW, maxH);
+                boolean same = minW == maxW && minH == maxH;
+                m.updateAppWidget(id, same ? port : new RemoteViews(build(c, snap, now, maxW, minH), port));
+            } catch (Exception e) {
+                // 1つ描けなくても、ほかのウィジェットは続ける
+            }
+        }
+        schedule(c);
+    }
+
+    private static PendingIntent tick(Context c) {
+        Intent i = new Intent(c, DayWidget.class);
+        i.setAction(ACT_TICK);
+        return PendingIntent.getBroadcast(c, 301, i, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+    }
+
+    // 「いま」の線を5分ごとに進める。画面が消えて眠っている端末は起こさない（起きたときに追いつく）
+    private static void schedule(Context c) {
+        try {
+            AlarmManager am = (AlarmManager) c.getSystemService(Context.ALARM_SERVICE);
+            if (am == null) return;
+            long step = 300000L;
+            long at = (System.currentTimeMillis() / step + 1) * step + 1000;
+            if (Build.VERSION.SDK_INT >= 31 && !am.canScheduleExactAlarms()) am.set(AlarmManager.RTC, at, tick(c));
+            else am.setExact(AlarmManager.RTC, at, tick(c));
+        } catch (Exception e) {
+            // 予約できなくても30分ごとの更新で追いつく
+        }
+    }
+
+    // その日の予定・シフト。終日は s = -1
+    static List<Item> items(JSONObject day) {
+        List<Item> out = new ArrayList<>();
+        if (day == null) return out;
+        JSONArray t = day.optJSONArray("t");
+        if (t != null) {
+            for (int k = 0; k < t.length(); k++) {
+                JSONArray a = t.optJSONArray(k);
+                if (a == null) continue;
+                Item it = new Item();
+                it.s = a.optInt(0, -1);
+                it.e = Math.min(1440, a.optInt(1, -1));
+                it.title = a.optString(2, "");
+                it.color = a.optString(3, "");
+                it.sub = a.optString(4, "");
+                out.add(it);
+            }
+            return out;
+        }
+        // 古い版の画面が書いた要約（終わりの時刻がない）
+        JSONArray l = day.optJSONArray("l");
+        for (int k = 0; l != null && k < l.length(); k++) {
+            JSONArray a = l.optJSONArray(k);
+            if (a == null) continue;
+            Item it = new Item();
+            String r = a.optString(0, "");
+            it.title = a.optString(1, "");
+            it.color = a.optString(2, "").length() > 0 ? a.optString(2, "") : a.optString(3, "");
+            it.sub = "";
+            if (r.indexOf(':') < 0) {
+                it.s = it.e = -1;
+            } else {
+                String[] p = r.split("–");
+                it.s = Card.toMin(p[0]);
+                it.e = p.length > 1 ? Card.toMin(p[1]) : it.s + 60;
+                if (it.e <= it.s) it.e = 1440;
+                it.e = Math.min(1440, it.e);
+                it.sub = CalendarWidget.shortRange(r);
+            }
+            out.add(it);
+        }
+        return out;
+    }
+
+    // 重なる予定を横に並べる（画面の ttLayout と同じ）
+    private static void arrange(List<Item> list) {
+        Collections.sort(list, new Comparator<Item>() {
+            @Override
+            public int compare(Item a, Item b) {
+                return a.s != b.s ? a.s - b.s : b.e - a.e;
+            }
+        });
+        int i = 0;
+        while (i < list.size()) {
+            int end = list.get(i).e;
+            int j = i;
+            List<Integer> cols = new ArrayList<>();
+            while (j < list.size() && (j == i || list.get(j).s < end)) {
+                Item it = list.get(j);
+                int k = 0;
+                while (k < cols.size() && cols.get(k) > it.s) k++;
+                if (k == cols.size()) cols.add(it.e);
+                else cols.set(k, it.e);
+                it.col = k;
+                end = Math.max(end, it.e);
+                j++;
+            }
+            for (int q = i; q < j; q++) list.get(q).n = cols.size();
+            i = j;
+        }
+    }
+
+    // 出す時間帯（時）を決める。入りきるなら予定を全部、入りきらなければ「いま」の1時間前から
+    static int[] range(List<Item> timed, int nowMin, float bodyDp) {
+        int most = Math.max(3, Math.min(24, (int) (bodyDp / 30f)));   // 1時間は30dpより詰めない
+        int least = Math.min(most, Math.max(3, (int) (bodyDp / 44f)));   // 予定が少ない日に、間延びさせない
+        int lo = nowMin / 60;
+        int hi = Math.min(24, nowMin / 60 + 2);
+        for (Item it : timed) {
+            lo = Math.min(lo, it.s / 60);
+            hi = Math.max(hi, Math.min(24, (it.e + 59) / 60));
+        }
+        if (hi - lo > most) {
+            int a = Math.max(lo, Math.min(nowMin / 60 - 1, hi - most));
+            return new int[]{a, a + most};
+        }
+        if (hi - lo < least && lo > 0 && lo == nowMin / 60) lo--;   // いまの少し前も見えるように
+        if (hi - lo < least) hi = Math.min(24, lo + least);
+        if (hi - lo < least) lo = Math.max(0, hi - least);
+        return new int[]{lo, hi};
+    }
+
+    private static int mix(int c, int base, float t) {
+        int r = Math.round(((c >> 16) & 255) * t + ((base >> 16) & 255) * (1 - t));
+        int g = Math.round(((c >> 8) & 255) * t + ((base >> 8) & 255) * (1 - t));
+        int b = Math.round((c & 255) * t + (base & 255) * (1 - t));
+        return 0xFF000000 | (r << 16) | (g << 8) | b;
+    }
+
+    static RemoteViews build(Context c, JSONObject snap, Calendar now, int wDp, int hDp) {
+        JSONObject th = W.theme(snap);
+        int bg = W.col(th, "bg", 0xFFF5F6F5);
+        int ink = W.col(th, "ink", 0xFF1D2120);
+        int ink2 = W.col(th, "ink2", 0xFF6B716E);
+        int sun = W.col(th, "sun", 0xFFA5473A);
+
+        String key = W.key(now.get(Calendar.YEAR), now.get(Calendar.MONTH) + 1, now.get(Calendar.DAY_OF_MONTH));
+        int nowMin = now.get(Calendar.HOUR_OF_DAY) * 60 + now.get(Calendar.MINUTE);
+        int dow = now.get(Calendar.DAY_OF_WEEK) - 1;
+        JSONObject days = snap.optJSONObject("days");
+        JSONObject hol = snap.optJSONObject("hol");
+        String holiday = hol != null ? hol.optString(key, "") : "";
+
+        List<Item> timed = new ArrayList<>();
+        List<Item> allDay = new ArrayList<>();
+        for (Item it : items(days != null ? days.optJSONObject(key) : null)) (it.s < 0 ? allDay : timed).add(it);
+        arrange(timed);
+
+        RemoteViews v = new RemoteViews(c.getPackageName(), R.layout.widget_day);
+        v.setInt(R.id.bg, "setColorFilter", bg);
+        v.setTextViewText(R.id.day_title, (now.get(Calendar.MONTH) + 1) + "月" + now.get(Calendar.DAY_OF_MONTH) + "日（"
+                + "日月火水木金土".charAt(dow) + "）");
+        v.setTextColor(R.id.day_title, dow == 0 || holiday.length() > 0 ? sun : ink);
+        String right = holiday;
+        if (right.isEmpty()) right = days == null ? "アプリを一度開いてください" : (timed.isEmpty() && allDay.isEmpty() ? "予定なし" : "");
+        v.setTextViewText(R.id.day_right, right);
+        v.setTextColor(R.id.day_right, holiday.length() > 0 ? sun : ink2);
+        v.setImageViewBitmap(R.id.day_img, draw(c, th, timed, allDay, nowMin, wDp - PAD * 2, hDp - PAD * 2 - HEAD));
+
+        StringBuilder say = new StringBuilder("今日の時間割");
+        for (Item it : allDay) say.append("、終日 ").append(it.title);
+        for (Item it : timed) say.append("、").append(Card.hhmm(it.s)).append(" ").append(it.title);
+        v.setContentDescription(R.id.day_img, say.toString());
+        v.setOnClickPendingIntent(R.id.root, W.open(c, "day", 33));
+        return v;
+    }
+
+    private static Bitmap draw(Context c, JSONObject th, List<Item> timed, List<Item> allDay, int nowMin, int wDp, int hDp) {
+        wDp = Math.max(60, wDp);
+        hDp = Math.max(60, hDp);
+        float d = c.getResources().getDisplayMetrics().density;
+        // 大きなタブレットでも、画像が重くなりすぎないようにする
+        d = (float) Math.min(d, Math.sqrt(1600000.0 / (wDp * hDp)));
+        int bg = W.col(th, "bg", 0xFFF5F6F5);
+        int ink = W.col(th, "ink", 0xFF1D2120);
+        int ink2 = W.col(th, "ink2", 0xFF6B716E);
+        int ink3 = W.col(th, "ink3", 0xFFA2A7A4);
+        int line = W.col(th, "line", 0xFFE2E4E2);
+        int accent = W.col(th, "accent", 0xFF2F4B6E);
+
+        Bitmap bmp = Bitmap.createBitmap(Math.round(wDp * d), Math.round(hDp * d), Bitmap.Config.ARGB_8888);
+        Canvas cv = new Canvas(bmp);
+        cv.scale(d, d);   // ここから先は dp で考える
+        Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+        TextPaint tp = new TextPaint(Paint.ANTI_ALIAS_FLAG | Paint.SUBPIXEL_TEXT_FLAG);
+        Typeface medium = Typeface.create("sans-serif-medium", Typeface.NORMAL);
+        float left = 34, right = wDp, top = 0;
+
+        // 終日の予定は、軸の上に並べる（多いときは「ほか」）
+        if (!allDay.isEmpty()) {
+            int show = Math.min(allDay.size(), wDp >= 220 ? 2 : 1);
+            float w = (right - left) / show;
+            for (int k = 0; k < show; k++) {
+                Item it = allDay.get(k);
+                int col = W.parse(it.color, accent);
+                block(cv, p, new RectF(left + w * k + 1, 0, left + w * (k + 1) - 2, 18), mix(col, bg, .24f), col);
+                String t = it.title + (k == show - 1 && allDay.size() > show ? " ほか" + (allDay.size() - show) : "");
+                text(cv, tp, t, left + w * k + 8, 13, w - 14, 11, ink, Typeface.DEFAULT);
+            }
+            text(cv, tp, "終日", 2, 13, left - 4, 10, ink3, Typeface.DEFAULT);
+            top = 22;
+        }
+
+        // 隠れている次の予定があれば、下に1行あける
+        int[] r = range(timed, nowMin, hDp - top - 8);
+        Item later = later(timed, r[1] * 60);
+        float bottom = hDp - 2;
+        if (later != null) {
+            bottom = hDp - 18;
+            r = range(timed, nowMin, bottom - top - 8);
+            later = later(timed, r[1] * 60);
+        }
+        float y0 = top + 7, hour = (bottom - y0) / (r[1] - r[0]);
+        int from = r[0] * 60, to = r[1] * 60;
+
+        p.setStyle(Paint.Style.FILL);
+        p.setColor(mix(accent, bg, .07f));
+        cv.drawRect(left, y0, right, bottom, p);
+        for (int h = r[0]; h <= r[1]; h++) {
+            float y = y0 + (h - r[0]) * hour;
+            p.setColor(line);
+            cv.drawRect(left, y - .5f, right, y + .5f, p);
+            if (h == r[1]) break;
+            tp.setTextAlign(Paint.Align.RIGHT);
+            tp.setTypeface(Typeface.DEFAULT);
+            tp.setTextSize(10);
+            tp.setColor(ink3);
+            cv.drawText(h + ":00", left - 5, y + 3.6f, tp);
+            tp.setTextAlign(Paint.Align.LEFT);
+        }
+
+        cv.save();
+        cv.clipRect(left - 5, y0 - 5, right, bottom + .5f);
+        for (Item it : timed) {
+            if (it.e <= from || it.s >= to) continue;
+            float a = y0 + (Math.max(it.s, from) - from) / 60f * hour;
+            float b = y0 + (Math.min(it.e, to) - from) / 60f * hour - 1;
+            b = Math.max(b, a + 15);
+            float w = (right - left) / it.n;
+            float x = left + w * it.col + 1;
+            int col = W.parse(it.color, accent);
+            RectF box = new RectF(x, a, x + w - 2, b);
+            block(cv, p, box, mix(col, bg, .26f), col);
+            float tx = box.left + 8, tw = box.width() - 11;
+            if (b - a >= 30) {
+                text(cv, tp, it.title, tx, a + 14, tw, 12, ink, medium);
+                text(cv, tp, it.sub, tx, a + 27, tw, 10, ink2, Typeface.DEFAULT);
+            } else {
+                // 低い箱は1行に。題名を先に置き、残りに時刻を入れる
+                float base = a + Math.min(b - a, 20) / 2 + 4;
+                float used = text(cv, tp, it.title, tx, base, tw, 11, ink, medium);
+                if (tw - used > 40) text(cv, tp, it.sub, tx + used + 6, base, tw - used - 6, 10, ink2, Typeface.DEFAULT);
+            }
+        }
+        if (nowMin >= from && nowMin <= to) {
+            float y = y0 + (nowMin - from) / 60f * hour;
+            p.setColor(NOW);
+            cv.drawRect(left, y - 1, right, y + 1, p);
+            cv.drawCircle(left, y, 4, p);
+        }
+        cv.restore();
+
+        if (later != null) {
+            int more = 0;
+            for (Item it : timed) if (it.s >= to && it != later) more++;
+            text(cv, tp, "↓ " + Card.hhmm(later.s) + "  " + later.title + (more > 0 ? "  ほか" + more + "件" : ""),
+                    left, hDp - 4, right - left, 11, ink2, Typeface.DEFAULT);
+        }
+        return bmp;
+    }
+
+    private static Item later(List<Item> timed, int to) {
+        for (Item it : timed) if (it.s >= to) return it;
+        return null;
+    }
+
+    private static void block(Canvas cv, Paint p, RectF box, int fill, int edge) {
+        Path round = new Path();
+        round.addRoundRect(box, 5, 5, Path.Direction.CW);
+        cv.save();
+        cv.clipPath(round);
+        p.setStyle(Paint.Style.FILL);
+        p.setColor(fill);
+        cv.drawRect(box, p);
+        p.setColor(edge);
+        cv.drawRect(box.left, box.top, box.left + 3, box.bottom, p);
+        cv.restore();
+    }
+
+    // 1行の文字。入りきらなければ「…」。使った幅を返す
+    private static float text(Canvas cv, TextPaint tp, String s, float x, float y, float w, float size, int color, Typeface f) {
+        if (s == null || s.length() == 0 || w < 8) return 0;
+        tp.setTextAlign(Paint.Align.LEFT);
+        tp.setTypeface(f);
+        tp.setTextSize(size);
+        tp.setColor(color);
+        String t = TextUtils.ellipsize(s.replace('\n', ' '), tp, w, TextUtils.TruncateAt.END).toString();
+        cv.drawText(t, x, y, tp);
+        return tp.measureText(t);
+    }
+}
+""")
+
 w(PKG_DIR + "/TimelineWidget.java", r"""package app.contodo;
 
 import android.app.AlarmManager;
@@ -2759,7 +3161,9 @@ import org.json.JSONObject;
 
 import java.io.File;
 import java.io.FileOutputStream;
+import java.util.ArrayList;
 import java.util.Calendar;
+import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
@@ -2825,7 +3229,62 @@ final class Selftest {
             }
         });
         if (!done.await(15, TimeUnit.SECONDS)) throw new Exception("shots timeout");
+        if (err[0] == null) dayShots(c);
         if (err[0] != null) throw err[0];
+    }
+
+    private static JSONArray tt(int s, int e, String title, String color, String sub) {
+        return new JSONArray().put(s).put(e).put(title).put(color).put(sub);
+    }
+
+    // 今日の時間割を、いろいろな日・時刻・大きさで描き、1枚に並べて保存する
+    private static void dayShots(final Context c) throws Exception {
+        JSONArray one = new JSONArray().put(tt(600, 1020, "NC", "#4A6A90", "10–17"));
+        JSONArray busy = new JSONArray().put(tt(-1, -1, "ゴミの日", "#5E8F76", "")).put(tt(-1, -1, "家賃", "", ""))
+                .put(tt(540, 570, "朝の打ち合わせ", "#C2554D", "9–9:30")).put(tt(600, 1020, "NC", "#4A6A90", "10–17"))
+                .put(tt(660, 750, "歯医者の予約がとても長い名前", "#C98A3E", "11–12:30")).put(tt(1110, 1140, "買い物", "", "18:30–19"))
+                .put(tt(1200, 1320, "映画", "#8A6495", "20–22"));
+        JSONArray wide = new JSONArray().put(tt(420, 480, "ランニング", "#5E8F76", "7–8")).put(tt(600, 960, "カフェ", "#B07D48", "早番 10–16"))
+                .put(tt(1260, 1440, "夜勤", "#4A6A90", "21–2"));
+        JSONArray old = new JSONArray().put(new JSONArray().put("10:00–17:00").put("NC").put("#4A6A90"))
+                .put(new JSONArray().put("19:00").put("歯医者").put("").put("#C2554D"));
+        JSONObject dark = new JSONObject().put("bg", "#111314").put("ink", "#E6E8E6").put("ink2", "#9AA09D").put("ink3", "#676D6A")
+                .put("line", "#262A2B").put("accent", "#A9B9D6").put("sun", "#D98A7E");
+        Object[][] cases = {
+                {one, "t", 16, 41, 320, 320, null}, {busy, "t", 11, 20, 320, 400, dark}, {wide, "t", 12, 5, 320, 240, null},
+                {null, "t", 23, 50, 320, 320, null}, {old, "l", 8, 10, 180, 320, null}, {busy, "t", 13, 0, 560, 300, null}};
+        final List<RemoteViews> rv = new ArrayList<>();
+        final List<int[]> size = new ArrayList<>();
+        for (Object[] k : cases) {
+            Calendar now = Calendar.getInstance();
+            now.set(2026, 11, 20, (Integer) k[2], (Integer) k[3]);
+            JSONObject snap = new JSONObject().put("days", k[0] == null ? new JSONObject()
+                    : new JSONObject().put("2026-12-20", new JSONObject().put((String) k[1], k[0])));
+            if (k[6] != null) snap.put("theme", k[6]).put("hol", new JSONObject().put("2026-12-20", "テスト祝日"));
+            rv.add(DayWidget.build(c, snap, now, (Integer) k[4], (Integer) k[5]));
+            size.add(new int[]{(Integer) k[4], (Integer) k[5]});
+        }
+        final CountDownLatch done = new CountDownLatch(1);
+        final Exception[] err = new Exception[1];
+        new Handler(Looper.getMainLooper()).post(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    float dens = c.getResources().getDisplayMetrics().density;
+                    for (int k = 0; k < rv.size(); k++) {
+                        save(rv.get(k).apply(c, new FrameLayout(c)), (int) (size.get(k)[0] * dens), (int) (size.get(k)[1] * dens),
+                                new File(c.getExternalFilesDir(null), "day-" + k + ".png"));
+                    }
+                } catch (Exception e) {
+                    err[0] = e;
+                } finally {
+                    done.countDown();
+                }
+            }
+        });
+        if (!done.await(15, TimeUnit.SECONDS)) throw new Exception("day shots timeout");
+        if (err[0] != null) throw err[0];
+        Log.i("ConTodo", "SELFTEST day shots saved");
     }
 
     // レシートの絵（品名は左、金額は右）を描いて、日本語の文字認識にかける。返ってきた「行」をログに出す
@@ -2943,6 +3402,7 @@ w(RES + "/values/strings.xml", r"""<?xml version="1.0" encoding="utf-8"?>
     <string name="app_name">ConTodo</string>
     <string name="widget_calendar_desc">月のカレンダーと、今日の予定・シフト</string>
     <string name="widget_pomodoro_desc">ポモドーロのタイマーと、今日の進み具合</string>
+    <string name="widget_day_desc">今日の予定とシフトを、時間の軸に並べて表示</string>
     <string name="widget_timeline_desc">いまの予定と次の予定（半透明）</string>
     <string name="widget_tasks_desc">残っているタスクと次の一歩（半透明）</string>
     <string name="widget_focus_desc">今日の集中時間と連続日数（半透明）</string>
@@ -3075,6 +3535,83 @@ widget_info("tasks", "tasks", 180, 110, 3, 3)
 widget_info("focus", "focus", 110, 110, 2, 2)
 widget_info("money", "money", 180, 110, 3, 2)
 widget_info("detox", "detox", 180, 180, 3, 3)
+
+w(RES + "/xml/day_widget_info.xml", r"""<?xml version="1.0" encoding="utf-8"?>
+<appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+    android:description="@string/widget_day_desc"
+    android:initialLayout="@layout/widget_day"
+    android:minWidth="180dp"
+    android:minHeight="250dp"
+    android:minResizeWidth="110dp"
+    android:minResizeHeight="150dp"
+    android:resizeMode="horizontal|vertical"
+    android:targetCellWidth="4"
+    android:targetCellHeight="4"
+    android:updatePeriodMillis="1800000"
+    android:widgetCategory="home_screen" />
+""")
+
+# 余白と見出しの高さは、DayWidget.java の PAD・HEAD と合わせる
+w(RES + "/layout/widget_day.xml", r"""<?xml version="1.0" encoding="utf-8"?>
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/root"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent">
+
+    <ImageView
+        android:id="@+id/bg"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:scaleType="fitXY"
+        android:src="@drawable/w_round" />
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:orientation="vertical"
+        android:padding="12dp">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="28dp"
+            android:orientation="horizontal"
+            android:paddingStart="4dp"
+            android:paddingEnd="2dp">
+
+            <TextView
+                android:id="@+id/day_title"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:includeFontPadding="false"
+                android:maxLines="1"
+                android:text="今日の時間割"
+                android:textColor="#1D2120"
+                android:textSize="15dp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/day_right"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:ellipsize="end"
+                android:gravity="end"
+                android:includeFontPadding="false"
+                android:maxLines="1"
+                android:paddingStart="8dp"
+                android:paddingTop="3dp"
+                android:textSize="11dp" />
+        </LinearLayout>
+
+        <ImageView
+            android:id="@+id/day_img"
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:layout_weight="1"
+            android:scaleType="fitStart" />
+    </LinearLayout>
+</FrameLayout>
+""")
 
 w(RES + "/layout/widget_card.xml", r"""<?xml version="1.0" encoding="utf-8"?>
 <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
@@ -3441,7 +3978,8 @@ adb logcat -d -s ConTodo:V > detox.log 2>&1
 adb shell ls -la /sdcard/Android/data/app.contodo/files/ >> emu.log 2>&1
 adb exec-out cat /sdcard/Android/data/app.contodo/files/cal-a.png > cal-a.png 2>/dev/null
 adb exec-out cat /sdcard/Android/data/app.contodo/files/cal-b.png > cal-b.png 2>/dev/null
-ls -la cal-a.png cal-b.png >> emu.log 2>&1
+for k in 0 1 2 3 4 5; do adb exec-out cat /sdcard/Android/data/app.contodo/files/day-$k.png > day-$k.png 2>/dev/null; done
+ls -la cal-a.png cal-b.png day-*.png >> emu.log 2>&1
 adb logcat -d | grep -iE "AndroidRuntime|FATAL|app\.contodo|ConTodo|chromium.*(ERROR|Uncaught)" | tail -120 > crash.log
 echo "emulator test done"
 """)
