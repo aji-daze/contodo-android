@@ -962,6 +962,27 @@ public class MainActivity extends Activity {
         }
     }
 
+    private boolean immersiveOn = false;
+    static final int IMMERSIVE = View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY | View.SYSTEM_UI_FLAG_FULLSCREEN
+            | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_LAYOUT_STABLE;
+
+    void applyImmersive() {
+        try {
+            View d = getWindow().getDecorView();
+            int f = d.getSystemUiVisibility();
+            d.setSystemUiVisibility(immersiveOn ? (f | IMMERSIVE) : (f & ~IMMERSIVE));
+        } catch (Exception e) {
+            // 隠せない端末ではバーを出したまま
+        }
+    }
+
+    // ほかのアプリから戻ったとき、全画面が解けていればかけ直す
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus && immersiveOn) applyImmersive();
+    }
+
     // ステータスバーとナビゲーションバーを、アプリのテーマの色に合わせる
     void applyBars(int c) {
         try {
@@ -1024,6 +1045,30 @@ public class MainActivity extends Activity {
                 @Override
                 public void run() {
                     applyBars(c);
+                }
+            });
+        }
+
+        // DESK を横に置いて使う間、画面を消さない
+        @JavascriptInterface
+        public void keepScreen(final boolean on) {
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    if (on) getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                    else getWindow().clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                }
+            });
+        }
+
+        // DESK の全画面：時計・電池のバーと下のバーを隠す（端から引き出すと一時的に出る）
+        @JavascriptInterface
+        public void immersive(final boolean on) {
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    immersiveOn = on;
+                    applyImmersive();
                 }
             });
         }
