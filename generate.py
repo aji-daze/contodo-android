@@ -517,6 +517,13 @@ final class Notifier {
         post(c, ID_DETOX_END, CHANNEL, "タイマー", NotificationManager.IMPORTANCE_HIGH, true,
                 "置けました", (min > 0 ? min + "分、" : "") + "スマホから離れられました。", "detox", 63);
     }
+
+    // 予定・シフトの始まりと終わり。押すと今日の時間割を開く
+    static final String CH_EVENT = "events_v1";
+    static void showEvent(Context c, int id, String title, String body) {
+        post(c, 1000 + id, CH_EVENT, "予定の始まりと終わり", NotificationManager.IMPORTANCE_HIGH, true,
+                title, body, "day", 64);
+    }
 }
 """)
 
@@ -1238,6 +1245,13 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void detoxCancel() {
             Nudge.sessionCancel(MainActivity.this);
+        }
+
+        // 予定・シフトの通知の予約（ページが次の2週間分を渡す）。空なら全部取り消す
+        @JavascriptInterface
+        public void remindConfig(String json) {
+            Reminders.save(MainActivity.this, json);
+            Reminders.armAll(MainActivity.this);
         }
 
         // 目標・お知らせの設定。変わるたびに予約を付け直す
@@ -3053,10 +3067,78 @@ public class DetoxReceiver extends BroadcastReceiver {
         } else if (a.equals(Nudge.ACT_BED)) {
             Nudge.bedtime(c);
             Nudge.armBed(c);
+        } else if (a.equals(Reminders.ACT)) {
+            Notifier.showEvent(c, i.getIntExtra("n", 0), i.getStringExtra("title"), i.getStringExtra("body"));
         } else if (a.equals(Nudge.ACT_END)) {
             // アプリを開いている間は、アプリ自身が結果を見せる
             if (!MainActivity.foreground) Notifier.showDetoxEnd(c, i.getIntExtra("min", 0));
         }
+    }
+}
+""")
+
+w(PKG_DIR + "/Reminders.java", r"""package app.contodo;
+
+import android.app.AlarmManager;
+import android.app.PendingIntent;
+import android.content.Context;
+import android.content.Intent;
+import android.os.Build;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+// 予定・シフトの始まりと終わりの通知を、端末のアラームで予約する。
+// どれを知らせるかはページ（ConTodo）が決めて、次の2週間分を渡してくる。通知するかは端末ごとの設定
+final class Reminders {
+    static final String ACT = "app.contodo.EVENT";
+    private static final int RC = 5000;   // 要求コードの始まり（ほかの予約と重ならないように）
+    private static final int MAX = 60;
+
+    private Reminders() { }
+
+    static void save(Context c, String json) {
+        W.p(c).edit().putString("evcfg", json == null ? "" : json).apply();
+    }
+
+    private static PendingIntent pi(Context c, int n, String title, String body) {
+        Intent i = new Intent(c, DetoxReceiver.class);
+        i.setAction(ACT);
+        i.setData(android.net.Uri.parse("contodo-ev://" + n));   // 1件ずつ別の予約にする
+        i.putExtra("n", n);
+        if (title != null) i.putExtra("title", title);
+        if (body != null) i.putExtra("body", body);
+        return PendingIntent.getBroadcast(c, RC + n, i, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+    }
+
+    // 前の予約を全部取り消してから、渡された分を予約し直す
+    static void armAll(Context c) {
+        AlarmManager am = (AlarmManager) c.getSystemService(Context.ALARM_SERVICE);
+        if (am == null) return;
+        int prev = W.p(c).getInt("evcount", 0);
+        for (int n = 0; n < prev; n++) am.cancel(pi(c, n, null, null));
+        int count = 0;
+        try {
+            JSONObject cfg = new JSONObject(W.p(c).getString("evcfg", "{}"));
+            JSONArray items = cfg.optJSONArray("items");
+            long now = System.currentTimeMillis();
+            for (int k = 0; items != null && k < items.length() && count < MAX; k++) {
+                JSONObject it = items.getJSONObject(k);
+                long at = it.optLong("at", 0);
+                if (at <= now) continue;
+                PendingIntent p = pi(c, count, it.optString("title", "予定"), it.optString("body", ""));
+                boolean exact = !(Build.VERSION.SDK_INT >= 31 && !am.canScheduleExactAlarms());
+                try {
+                    if (exact) am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, p);
+                    else am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, p);
+                } catch (SecurityException e) {
+                    am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, p);
+                }
+                count++;
+            }
+        } catch (Exception ignored) {
+        }
+        W.p(c).edit().putInt("evcount", count).apply();
     }
 }
 """)
@@ -3074,6 +3156,7 @@ public class BootReceiver extends BroadcastReceiver {
         String a = i.getAction();
         if (Intent.ACTION_BOOT_COMPLETED.equals(a) || Intent.ACTION_MY_PACKAGE_REPLACED.equals(a)) {
             Nudge.armAll(c);
+            Reminders.armAll(c);
             Widgets.updateAll(c);
         } else if (Widgets.ACT_MIDNIGHT.equals(a) || Intent.ACTION_DATE_CHANGED.equals(a)
                 || Intent.ACTION_TIME_CHANGED.equals(a) || Intent.ACTION_TIMEZONE_CHANGED.equals(a)) {
