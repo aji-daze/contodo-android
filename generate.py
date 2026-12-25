@@ -111,6 +111,11 @@ w("app/src/main/AndroidManifest.xml", r"""<?xml version="1.0" encoding="utf-8"?>
     <!-- 画面時間を数えるための「使用状況へのアクセス」。ユーザーが端末の設定で許可したときだけ働く -->
     <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <!-- 目覚まし：鳴らし続ける・ロック画面の上に出す・鳴っている間は眠らせない -->
+    <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
 
     <!-- 画面時間にアプリ名を出すため、ランチャーに出るアプリを見えるようにする -->
     <queries>
@@ -263,6 +268,35 @@ w("app/src/main/AndroidManifest.xml", r"""<?xml version="1.0" encoding="utf-8"?>
                 <action android:name="android.intent.action.TIMEZONE_CHANGED" />
             </intent-filter>
         </receiver>
+
+        <!-- 目覚まし。directBootAware = 再起動のあと、ロック解除の前でも動く -->
+        <receiver
+            android:name=".WakeReceiver"
+            android:directBootAware="true"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <action android:name="android.intent.action.TIME_SET" />
+                <action android:name="android.intent.action.TIMEZONE_CHANGED" />
+            </intent-filter>
+        </receiver>
+
+        <service
+            android:name=".WakeService"
+            android:directBootAware="true"
+            android:exported="false"
+            android:foregroundServiceType="mediaPlayback" />
+
+        <activity
+            android:name=".WakeActivity"
+            android:configChanges="orientation|screenSize|keyboard|keyboardHidden|smallestScreenSize|screenLayout|density"
+            android:directBootAware="true"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:launchMode="singleInstance"
+            android:taskAffinity="" />
     </application>
 </manifest>
 """)
@@ -749,10 +783,12 @@ public class MainActivity extends Activity {
     private void handleSelftest(Intent i) {
         if (i == null || !i.hasExtra("selftest")) return;
         final Context ctx = getApplicationContext();
+        final String what = String.valueOf(i.getStringExtra("selftest"));
         new Thread(new Runnable() {
             @Override
             public void run() {
-                Selftest.run(ctx);
+                if (what.startsWith("wake")) Selftest.wake(ctx, what);
+                else Selftest.run(ctx);
             }
         }).start();
     }
@@ -786,6 +822,8 @@ public class MainActivity extends Activity {
             nm.cancel(Notifier.ID_BED);
             nm.cancel(Notifier.ID_DETOX_END);
         }
+        // 通知を切っていて止める画面が出なかったときも、アプリを開けば止められる
+        if (WakeService.ringing) startActivity(new Intent(this, WakeActivity.class));
     }
 
     @Override
@@ -1252,6 +1290,50 @@ public class MainActivity extends Activity {
         public void remindConfig(String json) {
             Reminders.save(MainActivity.this, json);
             Reminders.armAll(MainActivity.this);
+        }
+
+        // ---- 目覚まし ----
+        @JavascriptInterface
+        public void alarmConfig(String json) {
+            Wake.save(MainActivity.this, json);
+        }
+
+        @JavascriptInterface
+        public String alarmStatus() {
+            return Wake.status(MainActivity.this);
+        }
+
+        @JavascriptInterface
+        public void alarmTest() {
+            Wake.test(MainActivity.this);
+        }
+
+        // 鳴らない原因になる設定の画面を開く
+        @JavascriptInterface
+        public void alarmFix(final String what) {
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    Uri pkg = Uri.parse("package:" + getPackageName());
+                    Intent i;
+                    if ("full".equals(what)) i = new Intent("android.settings.MANAGE_APP_USE_FULL_SCREEN_INTENT", pkg);
+                    else if ("exact".equals(what)) i = new Intent("android.settings.REQUEST_SCHEDULE_EXACT_ALARM", pkg);
+                    else if ("vol".equals(what)) i = new Intent(android.provider.Settings.ACTION_SOUND_SETTINGS);
+                    else if (Build.VERSION.SDK_INT >= 26) {
+                        i = new Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS);
+                        i.putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, getPackageName());
+                    } else i = new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS, pkg);
+                    try {
+                        startActivity(i);
+                    } catch (Exception e) {
+                        try {
+                            startActivity(new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS, pkg));
+                        } catch (Exception e2) {
+                            Toast.makeText(MainActivity.this, "設定を開けませんでした", Toast.LENGTH_LONG).show();
+                        }
+                    }
+                }
+            });
         }
 
         // 目標・お知らせの設定。変わるたびに予約を付け直す
@@ -3167,6 +3249,674 @@ public class BootReceiver extends BroadcastReceiver {
 }
 """)
 
+# ---------------------------------------------------------------- 目覚まし
+w(PKG_DIR + "/Wake.java", r"""package app.contodo;
+
+import android.app.AlarmManager;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.media.AudioManager;
+import android.os.Build;
+import android.util.Log;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.util.Calendar;
+import java.util.Locale;
+
+// 目覚まし。どれを何時に鳴らすかはページ（ConTodo）が決めて渡してくる。
+// 予約は次の1件だけを持ち、鳴るたびに次を予約し直す。
+// 設定は「端末保護」の領域に置く（夜中の自動更新で再起動しても、ロック解除の前に予約し直せるように）
+final class Wake {
+    static final String FIRE = "app.contodo.WAKE_FIRE";
+    static final String SNZ = "app.contodo.WAKE_SNZ";
+    static final String TEST = "app.contodo.WAKE_TEST";
+    static final String STOP = "app.contodo.WAKE_STOP";
+    static final String SNOOZE = "app.contodo.WAKE_SNOOZE";
+    static final String CANCEL = "app.contodo.WAKE_CANCEL";
+    static final String CH = "wake_v1";
+    static final String CH_INFO = "wake_info_v1";
+    static final int ID_RING = 20;
+    static final int ID_INFO = 21;
+    static final int AUTO_MAX = 3;              // 止められないまま自動でくり返す回数
+    private static final long LATE = 600000L;   // 電源が切れていて過ぎた分も、10分以内なら鳴らす
+
+    private Wake() { }
+
+    static SharedPreferences p(Context c) {
+        return c.createDeviceProtectedStorageContext().getSharedPreferences("wake", Context.MODE_PRIVATE);
+    }
+
+    static JSONObject cfg(Context c) {
+        try {
+            return new JSONObject(p(c).getString("cfg", "{}"));
+        } catch (Exception e) {
+            return new JSONObject();
+        }
+    }
+
+    static int snoozeMin(Context c) {
+        return Math.max(1, Math.min(60, cfg(c).optInt("snooze", 10)));
+    }
+
+    // after より後で、この目覚ましが次に鳴る時刻。無ければ 0
+    static long next(JSONObject a, long after) {
+        JSONArray days = a.optJSONArray("days");
+        if (days == null || days.length() == 0) {
+            long at = a.optLong("at", 0);
+            return at > after ? at : 0;
+        }
+        String[] hm = a.optString("time", "").split(":");
+        if (hm.length != 2) return 0;
+        int h;
+        int m;
+        try {
+            h = Integer.parseInt(hm[0]);
+            m = Integer.parseInt(hm[1]);
+        } catch (NumberFormatException e) {
+            return 0;
+        }
+        for (int k = 0; k < 8; k++) {
+            Calendar t = Calendar.getInstance();
+            t.setTimeInMillis(after);
+            t.add(Calendar.DAY_OF_MONTH, k);
+            t.set(Calendar.HOUR_OF_DAY, h);
+            t.set(Calendar.MINUTE, m);
+            t.set(Calendar.SECOND, 0);
+            t.set(Calendar.MILLISECOND, 0);
+            if (t.getTimeInMillis() <= after) continue;
+            int dow = t.get(Calendar.DAY_OF_WEEK) - 1;
+            for (int j = 0; j < days.length(); j++) {
+                if (days.optInt(j, -1) == dow) return t.getTimeInMillis();
+            }
+        }
+        return 0;
+    }
+
+    private static PendingIntent pi(Context c, String action, int rc) {
+        Intent i = new Intent(c, WakeReceiver.class);
+        i.setAction(action);
+        return PendingIntent.getBroadcast(c, rc, i, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+    }
+
+    private static void set(Context c, long at, PendingIntent fire) {
+        AlarmManager am = (AlarmManager) c.getSystemService(Context.ALARM_SERVICE);
+        if (am == null) return;
+        try {
+            // 目覚まし専用の予約。省電力の間も時刻どおりに鳴り、画面の上に時計の印が出る
+            am.setAlarmClock(new AlarmManager.AlarmClockInfo(at, W.open(c, "alarm", 65)), fire);
+        } catch (SecurityException e) {
+            am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, fire);
+        }
+    }
+
+    private static void unset(Context c, PendingIntent fire) {
+        AlarmManager am = (AlarmManager) c.getSystemService(Context.ALARM_SERVICE);
+        if (am != null) am.cancel(fire);
+    }
+
+    static void save(Context c, String json) {
+        p(c).edit().putString("cfg", json == null ? "{}" : json).commit();
+        arm(c, System.currentTimeMillis());
+    }
+
+    // after より後の、いちばん近い1件を予約する
+    static long arm(Context c, long after) {
+        JSONArray list = cfg(c).optJSONArray("list");
+        long best = 0;
+        String label = "";
+        for (int k = 0; list != null && k < list.length(); k++) {
+            JSONObject a = list.optJSONObject(k);
+            if (a == null) continue;
+            long t = next(a, after);
+            if (t > 0 && (best == 0 || t < best)) {
+                best = t;
+                label = a.optString("label", "");
+            }
+        }
+        p(c).edit().putLong("at", best).putString("label", label).commit();
+        if (best > 0) set(c, best, pi(c, FIRE, 201));
+        else unset(c, pi(c, FIRE, 201));
+        return best;
+    }
+
+    // 予約した時刻が来た
+    static void fired(Context c) {
+        SharedPreferences s = p(c);
+        long at = s.getLong("at", 0);
+        String label = s.getString("label", "");
+        arm(c, Math.max(System.currentTimeMillis(), at));
+        clearSnooze(c);
+        ring(c, label, 0);
+    }
+
+    static void snoozeFired(Context c) {
+        SharedPreferences s = p(c);
+        String label = s.getString("snzLabel", "");
+        int n = s.getInt("snzN", 0);
+        clearSnooze(c);
+        ring(c, label, n);
+    }
+
+    static void ring(Context c, String label, int n) {
+        Intent s = new Intent(c, WakeService.class);
+        s.putExtra("label", label);
+        s.putExtra("n", n);
+        try {
+            if (Build.VERSION.SDK_INT >= 26) c.startForegroundService(s);
+            else c.startService(s);
+        } catch (Exception e) {
+            // 鳴らす処理を始められない端末では、せめて通知で知らせる
+            Log.e("ConTodo", "wake service failed", e);
+            info(c, "目覚ましの時刻です", label, false);
+        }
+    }
+
+    static void stop(Context c) {
+        clearSnooze(c);
+        c.stopService(new Intent(c, WakeService.class));
+    }
+
+    // n = 自動でくり返した回数（自分で押したときは 0 に戻す）
+    static long snooze(Context c, String label, int n) {
+        long at = System.currentTimeMillis() + snoozeMin(c) * 60000L;
+        p(c).edit().putLong("snzAt", at).putString("snzLabel", label).putInt("snzN", n).commit();
+        set(c, at, pi(c, SNZ, 202));
+        c.stopService(new Intent(c, WakeService.class));
+        info(c, "スヌーズ中", clock(at) + " にもう一度鳴ります", true);
+        return at;
+    }
+
+    static void clearSnooze(Context c) {
+        unset(c, pi(c, SNZ, 202));
+        p(c).edit().remove("snzAt").remove("snzLabel").remove("snzN").commit();
+        NotificationManager nm = (NotificationManager) c.getSystemService(Context.NOTIFICATION_SERVICE);
+        if (nm != null) nm.cancel(ID_INFO);
+    }
+
+    static void missed(Context c, long at, String label) {
+        info(c, "鳴らした目覚ましが止められませんでした", clock(at) + (label.isEmpty() ? "" : "　" + label), false);
+    }
+
+    static void test(Context c) {
+        set(c, System.currentTimeMillis() + 10000L, pi(c, TEST, 203));
+    }
+
+    // 再起動やアプリの更新で予約が消えたあと
+    static void restore(Context c) {
+        SharedPreferences s = p(c);
+        long now = System.currentTimeMillis();
+        long at = s.getLong("at", 0);
+        long snz = s.getLong("snzAt", 0);
+        String label = s.getString("label", "");
+        arm(c, now);
+        if (at > 0 && at <= now) {
+            clearSnooze(c);
+            if (now - at <= LATE) ring(c, label, 0);
+            else info(c, "目覚ましを鳴らせませんでした", clock(at) + " に電源が切れていました", false);
+        } else if (snz > now) {
+            set(c, snz, pi(c, SNZ, 202));
+            info(c, "スヌーズ中", clock(snz) + " にもう一度鳴ります", true);
+        } else if (snz > 0) {
+            snoozeFired(c);
+        }
+    }
+
+    static String clock(long t) {
+        Calendar k = Calendar.getInstance();
+        k.setTimeInMillis(t);
+        return String.format(Locale.US, "%d:%02d", k.get(Calendar.HOUR_OF_DAY), k.get(Calendar.MINUTE));
+    }
+
+    private static Notification.Builder builder(Context c, String ch, String name, int importance, boolean quiet) {
+        if (Build.VERSION.SDK_INT < 26) return new Notification.Builder(c);
+        NotificationChannel k = new NotificationChannel(ch, name, importance);
+        if (quiet) {
+            k.setSound(null, null);   // 音と振動は WakeService が出す
+            k.enableVibration(false);
+        }
+        k.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+        NotificationManager nm = (NotificationManager) c.getSystemService(Context.NOTIFICATION_SERVICE);
+        if (nm != null) nm.createNotificationChannel(k);
+        return new Notification.Builder(c, ch);
+    }
+
+    private static Notification.Action act(String title, PendingIntent p) {
+        return new Notification.Action.Builder(null, title, p).build();
+    }
+
+    // 鳴っている間の通知。画面が消えていれば、全画面（WakeActivity）で出る
+    static Notification ringing(Context c, String label) {
+        Intent i = new Intent(c, WakeActivity.class);
+        i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_NO_USER_ACTION);
+        PendingIntent full = PendingIntent.getActivity(c, 204, i,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        Notification.Builder b = builder(c, CH, "目覚まし", NotificationManager.IMPORTANCE_HIGH, true);
+        b.setSmallIcon(R.drawable.ic_notify)
+                .setContentTitle(label.isEmpty() ? "目覚まし" : label)
+                .setContentText(clock(System.currentTimeMillis()))
+                .setCategory(Notification.CATEGORY_ALARM)
+                .setVisibility(Notification.VISIBILITY_PUBLIC)
+                .setOngoing(true)
+                .setContentIntent(full)
+                .setFullScreenIntent(full, true)
+                .addAction(act("スヌーズ " + snoozeMin(c) + "分", pi(c, SNOOZE, 205)))
+                .addAction(act("止める", pi(c, STOP, 206)));
+        if (Build.VERSION.SDK_INT < 26) b.setPriority(Notification.PRIORITY_MAX);
+        if (Build.VERSION.SDK_INT >= 31) b.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE);
+        return b.build();
+    }
+
+    private static void info(Context c, String title, String body, boolean snoozing) {
+        NotificationManager nm = (NotificationManager) c.getSystemService(Context.NOTIFICATION_SERVICE);
+        if (nm == null) return;
+        Notification.Builder b = snoozing
+                ? builder(c, CH_INFO, "目覚ましのスヌーズ", NotificationManager.IMPORTANCE_LOW, true)
+                : builder(c, "wake_missed_v1", "鳴らなかった・止められなかった目覚まし", NotificationManager.IMPORTANCE_HIGH, false);
+        b.setSmallIcon(R.drawable.ic_notify)
+                .setContentTitle(title)
+                .setContentText(body)
+                .setVisibility(Notification.VISIBILITY_PUBLIC)
+                .setContentIntent(W.open(c, "alarm", 66));
+        if (snoozing) b.setOngoing(true).addAction(act("止める", pi(c, CANCEL, 207)));
+        else b.setAutoCancel(true);
+        nm.notify(ID_INFO, b.build());
+    }
+
+    // 鳴らない原因になる設定を調べる（ページで知らせる）
+    static String status(Context c) {
+        JSONObject o = new JSONObject();
+        try {
+            NotificationManager nm = (NotificationManager) c.getSystemService(Context.NOTIFICATION_SERVICE);
+            AlarmManager am = (AlarmManager) c.getSystemService(Context.ALARM_SERVICE);
+            AudioManager au = (AudioManager) c.getSystemService(Context.AUDIO_SERVICE);
+            boolean notif = nm != null && nm.areNotificationsEnabled();
+            if (notif && Build.VERSION.SDK_INT >= 26) {
+                NotificationChannel k = nm.getNotificationChannel(CH);
+                notif = k == null || k.getImportance() >= NotificationManager.IMPORTANCE_HIGH;
+            }
+            o.put("notif", notif);
+            o.put("full", Build.VERSION.SDK_INT < 34 || (nm != null && nm.canUseFullScreenIntent()));
+            o.put("exact", Build.VERSION.SDK_INT < 31 || (am != null && am.canScheduleExactAlarms()));
+            o.put("vol", au != null ? au.getStreamVolume(AudioManager.STREAM_ALARM) : 1);
+            o.put("at", p(c).getLong("at", 0));
+        } catch (Exception e) {
+            // 調べられない項目は出さない
+        }
+        return o.toString();
+    }
+}
+""")
+
+w(PKG_DIR + "/WakeReceiver.java", r"""package app.contodo;
+
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.Intent;
+import android.os.PowerManager;
+import android.util.Log;
+
+public class WakeReceiver extends BroadcastReceiver {
+    @Override
+    public void onReceive(Context c, Intent i) {
+        String a = i.getAction();
+        if (a == null) return;
+        Log.i("ConTodo", "WAKE " + a);
+        if (Wake.FIRE.equals(a) || Wake.SNZ.equals(a) || Wake.TEST.equals(a)) {
+            // 鳴らし始めるまでに端末が眠り直さないようにする
+            PowerManager pm = (PowerManager) c.getSystemService(Context.POWER_SERVICE);
+            if (pm != null) pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "contodo:wakefire").acquire(15000L);
+        }
+        if (Wake.FIRE.equals(a)) Wake.fired(c);
+        else if (Wake.SNZ.equals(a)) Wake.snoozeFired(c);
+        else if (Wake.TEST.equals(a)) Wake.ring(c, "目覚ましのテスト", Wake.AUTO_MAX);
+        else if (Wake.STOP.equals(a)) Wake.stop(c);
+        else if (Wake.SNOOZE.equals(a)) Wake.snooze(c, WakeService.label, 0);
+        else if (Wake.CANCEL.equals(a)) Wake.clearSnooze(c);
+        else if (Intent.ACTION_TIME_CHANGED.equals(a) || Intent.ACTION_TIMEZONE_CHANGED.equals(a)) {
+            Wake.arm(c, System.currentTimeMillis());
+        } else if (Intent.ACTION_LOCKED_BOOT_COMPLETED.equals(a) || Intent.ACTION_BOOT_COMPLETED.equals(a)
+                || Intent.ACTION_MY_PACKAGE_REPLACED.equals(a)) {
+            Wake.restore(c);
+        }
+    }
+}
+""")
+
+w(PKG_DIR + "/WakeService.java", r"""package app.contodo;
+
+import android.app.Service;
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.ServiceInfo;
+import android.media.AudioAttributes;
+import android.media.AudioManager;
+import android.media.MediaPlayer;
+import android.media.RingtoneManager;
+import android.media.ToneGenerator;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Handler;
+import android.os.IBinder;
+import android.os.Looper;
+import android.os.PowerManager;
+import android.os.VibrationEffect;
+import android.os.Vibrator;
+import android.util.Log;
+
+// 目覚ましを鳴らし続ける。止める・スヌーズを押すか、5分たつと終わる
+public class WakeService extends Service {
+    static volatile boolean ringing = false;
+    static volatile String label = "";
+    private static final long RING_MS = 300000L;
+    private static final long[] VIB = {0, 700, 500};
+
+    private final Handler h = new Handler(Looper.getMainLooper());
+    private MediaPlayer mp;
+    private ToneGenerator tone;
+    private Vibrator vib;
+    private PowerManager.WakeLock lock;
+    private float vol;
+    private int n;
+    private long startedAt;
+
+    @Override
+    public IBinder onBind(Intent i) {
+        return null;
+    }
+
+    @Override
+    public int onStartCommand(Intent i, int flags, int id) {
+        String l = i != null ? i.getStringExtra("label") : null;
+        label = l == null ? "" : l;
+        n = i != null ? i.getIntExtra("n", 0) : 0;
+        ringing = true;
+        startedAt = System.currentTimeMillis();
+        if (Build.VERSION.SDK_INT >= 29) {
+            startForeground(Wake.ID_RING, Wake.ringing(this, label), ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
+        } else {
+            startForeground(Wake.ID_RING, Wake.ringing(this, label));
+        }
+        h.removeCallbacksAndMessages(null);
+        if (lock == null) {
+            PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+            if (pm != null) {
+                lock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "contodo:wakering");
+                lock.setReferenceCounted(false);
+            }
+        }
+        if (lock != null) lock.acquire(RING_MS + 10000L);
+        if (mp == null && tone == null) sound();
+        else fade();
+        vibrate();
+        h.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                // 止められないまま5分。何度か自動でくり返し、それでもだめなら通知だけ残す
+                if (n < Wake.AUTO_MAX) {
+                    Wake.snooze(WakeService.this, label, n + 1);
+                } else {
+                    Wake.missed(WakeService.this, startedAt, label);
+                    stopSelf();
+                }
+            }
+        }, RING_MS);
+        Log.i("ConTodo", "WAKE ringing n=" + n + " player=" + (mp != null) + " tone=" + (tone != null));
+        return START_REDELIVER_INTENT;
+    }
+
+    private boolean inCall() {
+        AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+        return am != null && (am.getMode() == AudioManager.MODE_IN_CALL || am.getMode() == AudioManager.MODE_IN_COMMUNICATION);
+    }
+
+    @SuppressWarnings("deprecation")
+    private void sound() {
+        AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+        if (am != null) am.requestAudioFocus(null, AudioManager.STREAM_ALARM, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT);
+        int[] types = {RingtoneManager.TYPE_ALARM, RingtoneManager.TYPE_RINGTONE, RingtoneManager.TYPE_NOTIFICATION};
+        for (int t : types) {
+            MediaPlayer m = new MediaPlayer();
+            try {
+                Uri u = RingtoneManager.getActualDefaultRingtoneUri(this, t);
+                if (u == null) u = RingtoneManager.getDefaultUri(t);
+                if (u == null) throw new Exception("no sound");
+                m.setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ALARM)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build());
+                m.setDataSource(this, u);
+                m.setLooping(true);
+                m.prepare();
+                mp = m;
+                fade();
+                m.start();
+                return;
+            } catch (Exception e) {
+                m.release();
+                mp = null;
+            }
+        }
+        // 音のファイルが1つも読めないとき（ロック解除の前など）は、端末が作る音で鳴らす
+        try {
+            tone = new ToneGenerator(AudioManager.STREAM_ALARM, inCall() ? 20 : 100);
+            h.post(new Runnable() {
+                @Override
+                public void run() {
+                    if (tone == null) return;
+                    tone.startTone(ToneGenerator.TONE_CDMA_ALERT_CALL_GUARD, 900);
+                    h.postDelayed(this, 1500);
+                }
+            });
+        } catch (RuntimeException e) {
+            Log.e("ConTodo", "wake tone failed", e);
+        }
+    }
+
+    // 小さい音から20秒かけて大きくする。通話中は小さいまま
+    private void fade() {
+        if (mp == null) return;
+        final boolean call = inCall();
+        vol = 0.1f;
+        mp.setVolume(vol, vol);
+        if (call) return;
+        h.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                if (mp == null) return;
+                vol = Math.min(1f, vol + 0.045f);
+                mp.setVolume(vol, vol);
+                if (vol < 1f) h.postDelayed(this, 1000);
+            }
+        }, 1000);
+    }
+
+    @SuppressWarnings("deprecation")
+    private void vibrate() {
+        vib = (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
+        if (vib == null || !vib.hasVibrator()) return;
+        AudioAttributes aa = new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ALARM).build();
+        if (Build.VERSION.SDK_INT >= 26) vib.vibrate(VibrationEffect.createWaveform(VIB, 0), aa);
+        else vib.vibrate(VIB, 0, aa);
+    }
+
+    @SuppressWarnings("deprecation")
+    @Override
+    public void onDestroy() {
+        ringing = false;
+        h.removeCallbacksAndMessages(null);
+        if (mp != null) {
+            mp.release();
+            mp = null;
+        }
+        if (tone != null) {
+            tone.release();
+            tone = null;
+        }
+        if (vib != null) vib.cancel();
+        AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+        if (am != null) am.abandonAudioFocus(null);
+        if (lock != null && lock.isHeld()) lock.release();
+        Log.i("ConTodo", "WAKE stopped");
+        super.onDestroy();
+    }
+}
+""")
+
+w(PKG_DIR + "/WakeActivity.java", r"""package app.contodo;
+
+import android.app.Activity;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.view.Gravity;
+import android.view.View;
+import android.view.WindowManager;
+import android.widget.LinearLayout;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import java.util.Calendar;
+
+// 鳴っている間の画面。ロック画面の上に出る
+public class WakeActivity extends Activity {
+    private final Handler h = new Handler(Looper.getMainLooper());
+    private TextView clock;
+    private TextView date;
+    private TextView name;
+
+    private int dp(float v) {
+        return Math.round(v * getResources().getDisplayMetrics().density);
+    }
+
+    private TextView text(float dpSize, int color) {
+        TextView t = new TextView(this);
+        // 文字の大きさの設定に左右されると、時刻が1行に入らないため dp で決める
+        t.setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP, dpSize);
+        t.setTextColor(color);
+        t.setGravity(Gravity.CENTER);
+        return t;
+    }
+
+    private TextView button(String s, boolean filled) {
+        TextView t = text(18, filled ? 0xFF000000 : 0xFFFFFFFF);
+        t.setText(s);
+        t.setClickable(true);
+        t.setFocusable(true);
+        GradientDrawable g = new GradientDrawable();
+        g.setCornerRadius(dp(36));
+        if (filled) g.setColor(0xFFFFFFFF);
+        else g.setStroke(dp(1), 0xFF6A6F73);
+        t.setBackground(g);
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(dp(300), dp(72));
+        p.topMargin = dp(14);
+        t.setLayoutParams(p);
+        return t;
+    }
+
+    @SuppressWarnings("deprecation")
+    @Override
+    protected void onCreate(Bundle b) {
+        super.onCreate(b);
+        if (Build.VERSION.SDK_INT >= 27) {
+            setShowWhenLocked(true);
+            setTurnScreenOn(true);
+        } else {
+            getWindow().addFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED
+                    | WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON);
+        }
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        getWindow().setStatusBarColor(Color.BLACK);
+        getWindow().setNavigationBarColor(Color.BLACK);
+        getWindow().getDecorView().setSystemUiVisibility(0);
+
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setGravity(Gravity.CENTER);
+        root.setBackgroundColor(Color.BLACK);
+        root.setPadding(dp(24), dp(24), dp(24), dp(24));
+        date = text(16, 0xFF9AA0A4);
+        clock = text(96, 0xFFFFFFFF);
+        clock.setTypeface(Typeface.create("sans-serif-thin", Typeface.NORMAL));
+        clock.setIncludeFontPadding(false);
+        name = text(20, 0xFFFFFFFF);
+        name.setMaxLines(2);
+        name.setPadding(0, dp(10), 0, dp(34));
+        TextView snooze = button("スヌーズ " + Wake.snoozeMin(this) + "分", false);
+        TextView stop = button("止める", true);
+        root.addView(date);
+        root.addView(clock);
+        root.addView(name);
+        root.addView(snooze);
+        root.addView(stop);
+        setContentView(root);
+
+        snooze.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (WakeService.ringing) {
+                    long at = Wake.snooze(WakeActivity.this, WakeService.label, 0);
+                    Toast.makeText(getApplicationContext(), Wake.clock(at) + " にもう一度鳴ります", Toast.LENGTH_SHORT).show();
+                }
+                finish();
+            }
+        });
+        stop.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                Wake.stop(WakeActivity.this);
+                finish();
+            }
+        });
+    }
+
+    private final Runnable tick = new Runnable() {
+        @Override
+        public void run() {
+            // 通知から止めたときや、時間切れのときも、この画面を閉じる
+            if (!WakeService.ringing) {
+                finish();
+                return;
+            }
+            Calendar k = Calendar.getInstance();
+            String now = Wake.clock(k.getTimeInMillis());
+            if (!now.contentEquals(clock.getText())) {
+                clock.setText(now);
+                date.setText((k.get(Calendar.MONTH) + 1) + "月" + k.get(Calendar.DAY_OF_MONTH) + "日（"
+                        + "日月火水木金土".charAt(k.get(Calendar.DAY_OF_WEEK) - 1) + "）");
+            }
+            if (!WakeService.label.contentEquals(name.getText())) name.setText(WakeService.label);
+            h.postDelayed(this, 500);
+        }
+    };
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        h.post(tick);
+    }
+
+    @Override
+    protected void onStop() {
+        h.removeCallbacks(tick);
+        super.onStop();
+    }
+
+    @Override
+    public void onBackPressed() {
+        // 寝ぼけて戻るを押しても、鳴ったまま画面だけ消えないようにする
+    }
+}
+""")
+
 w(PKG_DIR + "/DetoxWidget.java", r"""package app.contodo;
 
 import android.appwidget.AppWidgetManager;
@@ -3489,6 +4239,26 @@ final class Selftest {
         FileOutputStream os = new FileOutputStream(f);
         bmp.compress(Bitmap.CompressFormat.PNG, 100, os);
         os.close();
+    }
+
+    // 目覚ましの試験。wake = 25秒後に1回、wakeboot = 6分後に1回（再起動しても予約が残るかを見る）
+    static void wake(Context c, String what) {
+        try {
+            JSONObject thu = new JSONObject().put("time", "07:00").put("days", new JSONArray().put(4));
+            Calendar k = Calendar.getInstance();
+            k.clear();
+            k.set(2026, Calendar.DECEMBER, 24, 7, 0, 0);   // 木曜 7:00 ちょうど → 次は翌週
+            long a = k.getTimeInMillis();
+            Log.i("ConTodo", "SELFTEST wake next same=" + (Wake.next(thu, a) - a) / 3600000L
+                    + "h before=" + (Wake.next(thu, a - 60000L) - a) + " none=" + Wake.next(new JSONObject().put("at", a), a));
+            long at = System.currentTimeMillis() + ("wakeboot".equals(what) ? 360000L : 25000L);
+            Wake.save(c, new JSONObject().put("v", 1).put("snooze", 1).put("list", new JSONArray().put(
+                    new JSONObject().put("id", "t").put("time", "07:00").put("days", new JSONArray())
+                            .put("at", at).put("label", "早番の日"))).toString());
+            Log.i("ConTodo", "SELFTEST wake status=" + Wake.status(c));
+        } catch (Throwable e) {
+            Log.e("ConTodo", "SELFTEST wake failed", e);
+        }
     }
 
     static void run(Context c) {
@@ -4111,6 +4881,66 @@ adb exec-out cat /sdcard/Android/data/app.contodo/files/cal-b.png > cal-b.png 2>
 for k in 0 1 2 3 4 5; do adb exec-out cat /sdcard/Android/data/app.contodo/files/day-$k.png > day-$k.png 2>/dev/null; done
 ls -la cal-a.png cal-b.png day-*.png >> emu.log 2>&1
 adb logcat -d | grep -iE "AndroidRuntime|FATAL|app\.contodo|ConTodo|chromium.*(ERROR|Uncaught)" | tail -120 > crash.log
+
+# ---- 目覚まし ----
+# 画面の文字を探して押す
+tap() {
+  adb shell uiautomator dump /sdcard/u.xml > /dev/null 2>&1
+  adb exec-out cat /sdcard/u.xml > u.xml
+  python3 - "$1" <<'PY' > tap.txt
+import re, sys
+x = open("u.xml", encoding="utf-8", errors="replace").read()
+m = re.search(r'text="' + re.escape(sys.argv[1]) + r'[^"]*"[^>]*bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', x)
+print((int(m[1]) + int(m[3])) // 2, (int(m[2]) + int(m[4])) // 2) if m else print("")
+PY
+  echo "tap $1 -> $(cat tap.txt)"
+  [ -s tap.txt ] && [ -n "$(tr -d '\n' < tap.txt)" ] && adb shell input tap $(cat tap.txt)
+}
+state() {
+  echo "service: $(adb shell dumpsys activity services app.contodo | grep -cE 'ServiceRecord.*WakeService') foreground: $(adb shell dumpsys activity services app.contodo | grep -E 'isForeground=true' | head -1)"
+  echo "screen: $(adb shell dumpsys power | grep -E 'mWakefulness=' | head -1)"
+  echo "top: $(adb shell dumpsys activity activities | grep -E 'topResumedActivity|mResumedActivity' | head -1)"
+  echo "player: $(adb shell dumpsys audio | grep -E 'USAGE_ALARM' | grep -E 'state:started' | tail -1)"
+  echo "next alarm clock:"; adb shell dumpsys alarm | grep -A6 -iE "next alarm clock" | head -8
+  adb shell dumpsys alarm | grep -E "app.contodo.WAKE" | head -6
+}
+{
+  adb logcat -c
+  adb shell am start -n app.contodo/.MainActivity --es action alarm > /dev/null 2>&1
+  sleep 12
+  adb exec-out screencap -p > shot-alarm.png
+  echo "=== armed ==="
+  adb shell am start -n app.contodo/.MainActivity --es selftest wake
+  sleep 6; state
+  adb shell input keyevent 223
+  sleep 4; echo "=== screen off ==="; state
+  sleep 24; echo "=== ringing (locked) ==="; state
+  adb exec-out screencap -p > shot-wake.png
+  tap "スヌーズ"
+  sleep 4; echo "=== snoozed ==="; state
+  adb shell dumpsys notification --noredact | grep -E "android.title=|android.text=" | head -8
+  adb shell input keyevent 223
+  sleep 62; echo "=== ringing again ==="; state
+  tap "止める"
+  sleep 4; echo "=== stopped ==="; state
+  echo "=== while using another app ==="
+  adb shell input keyevent 224; adb shell wm dismiss-keyguard; sleep 2
+  adb shell am start -n app.contodo/.MainActivity --es selftest wake > /dev/null
+  sleep 5; adb shell am start -a android.settings.SETTINGS > /dev/null
+  sleep 24; state
+  adb exec-out screencap -p > shot-wake2.png
+  adb shell am start -n app.contodo/.MainActivity > /dev/null
+  sleep 5; tap "止める"; sleep 3; echo "=== stopped from app ==="; state
+  adb logcat -d -s ConTodo:V AndroidRuntime:E
+  echo "=== reboot ==="
+  adb shell am start -n app.contodo/.MainActivity --es selftest wakeboot > /dev/null
+  sleep 6; adb shell dumpsys alarm | grep -E "app.contodo.WAKE" | head -3
+  adb reboot
+  timeout 150 adb wait-for-device
+  for k in $(seq 1 60); do [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ] && break; sleep 2; done
+  sleep 20; echo "after boot:"; adb shell dumpsys alarm | grep -E "app.contodo.WAKE" | head -3
+  adb logcat -d -s ConTodo:V AndroidRuntime:E | tail -20
+} > wake.log 2>&1
 echo "emulator test done"
 """)
 
