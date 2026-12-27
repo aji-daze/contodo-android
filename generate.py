@@ -296,7 +296,8 @@ w("app/src/main/AndroidManifest.xml", r"""<?xml version="1.0" encoding="utf-8"?>
             android:excludeFromRecents="true"
             android:exported="false"
             android:launchMode="singleInstance"
-            android:taskAffinity="" />
+            android:taskAffinity=""
+            android:theme="@style/WakeTheme" />
     </application>
 </manifest>
 """)
@@ -3770,6 +3771,11 @@ public class WakeService extends Service {
 w(PKG_DIR + "/WakeActivity.java", r"""package app.contodo;
 
 import android.app.Activity;
+import android.app.KeyguardManager;
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
@@ -3777,6 +3783,8 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
+import android.util.Log;
 import android.view.Gravity;
 import android.view.View;
 import android.view.WindowManager;
@@ -3786,12 +3794,27 @@ import android.widget.Toast;
 
 import java.util.Calendar;
 
-// 鳴っている間の画面。ロック画面の上に出る
+// 鳴っている間の画面。ロック画面の上に出る。
+// 寝起きの目に合わせて、黒地に暗い色だけを使い、画面の明るさも下げる。
+// 止めたあとは、明るいロック画面を見せないよう、画面が消えるまで真っ黒のまま上に残る
 public class WakeActivity extends Activity {
+    private static final int FG = 0xFFA89880;
+    private static final int SUB = 0xFF6E6558;
+    private static final float DIM = 0.1f;
+
     private final Handler h = new Handler(Looper.getMainLooper());
     private TextView clock;
     private TextView date;
     private TextView name;
+    private LinearLayout root;
+    private boolean dark;
+    private final BroadcastReceiver off = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context c, Intent i) {
+            // 画面が消えたら役目は終わり。次に点けたときは、ふつうのロック画面に戻す
+            if (dark && !WakeService.ringing) finish();
+        }
+    };
 
     private int dp(float v) {
         return Math.round(v * getResources().getDisplayMetrics().density);
@@ -3807,14 +3830,14 @@ public class WakeActivity extends Activity {
     }
 
     private TextView button(String s, boolean filled) {
-        TextView t = text(18, filled ? 0xFF000000 : 0xFFFFFFFF);
+        TextView t = text(18, FG);
         t.setText(s);
         t.setClickable(true);
         t.setFocusable(true);
         GradientDrawable g = new GradientDrawable();
         g.setCornerRadius(dp(36));
-        if (filled) g.setColor(0xFFFFFFFF);
-        else g.setStroke(dp(1), 0xFF6A6F73);
+        if (filled) g.setColor(0xFF2A251E);
+        else g.setStroke(dp(1), 0xFF3A352D);
         t.setBackground(g);
         LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(dp(300), dp(72));
         p.topMargin = dp(14);
@@ -3833,21 +3856,19 @@ public class WakeActivity extends Activity {
             getWindow().addFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED
                     | WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON);
         }
-        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         getWindow().setStatusBarColor(Color.BLACK);
         getWindow().setNavigationBarColor(Color.BLACK);
-        getWindow().getDecorView().setSystemUiVisibility(0);
 
-        LinearLayout root = new LinearLayout(this);
+        root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setGravity(Gravity.CENTER);
         root.setBackgroundColor(Color.BLACK);
         root.setPadding(dp(24), dp(24), dp(24), dp(24));
-        date = text(16, 0xFF9AA0A4);
-        clock = text(96, 0xFFFFFFFF);
+        date = text(16, SUB);
+        clock = text(96, FG);
         clock.setTypeface(Typeface.create("sans-serif-thin", Typeface.NORMAL));
         clock.setIncludeFontPadding(false);
-        name = text(20, 0xFFFFFFFF);
+        name = text(20, FG);
         name.setMaxLines(2);
         name.setPadding(0, dp(10), 0, dp(34));
         TextView snooze = button("スヌーズ " + Wake.snoozeMin(this) + "分", false);
@@ -3858,24 +3879,72 @@ public class WakeActivity extends Activity {
         root.addView(snooze);
         root.addView(stop);
         setContentView(root);
+        look(false);
+        registerReceiver(off, new IntentFilter(Intent.ACTION_SCREEN_OFF));
 
         snooze.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 if (WakeService.ringing) {
                     long at = Wake.snooze(WakeActivity.this, WakeService.label, 0);
-                    Toast.makeText(getApplicationContext(), Wake.clock(at) + " にもう一度鳴ります", Toast.LENGTH_SHORT).show();
+                    // ロック中は次の時刻を通知で見られるので、黒い画面に明るい吹き出しを出さない
+                    WakeService.ringing = false;   // サービスが終わるのを待たずに黒くする
+                    if (!locked()) Toast.makeText(getApplicationContext(), Wake.clock(at) + " にもう一度鳴ります", Toast.LENGTH_SHORT).show();
                 }
-                finish();
+                close();
             }
         });
         stop.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 Wake.stop(WakeActivity.this);
-                finish();
+                WakeService.ringing = false;
+                close();
             }
         });
+    }
+
+    private boolean locked() {
+        KeyguardManager km = (KeyguardManager) getSystemService(Context.KEYGUARD_SERVICE);
+        return km != null && km.isKeyguardLocked();
+    }
+
+    // black = 止めたあとの真っ黒な画面。画面を点けたままにする指定を外し、端末の設定の時間で消す
+    @SuppressWarnings("deprecation")
+    private void look(boolean black) {
+        dark = black;
+        WindowManager.LayoutParams p = getWindow().getAttributes();
+        p.screenBrightness = black ? 0f : DIM;
+        getWindow().setAttributes(p);
+        if (black) getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        else getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        getWindow().getDecorView().setSystemUiVisibility(black
+                ? View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                        | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                : 0);
+        for (int i = 0; i < root.getChildCount(); i++) {
+            root.getChildAt(i).setVisibility(black ? View.INVISIBLE : View.VISIBLE);
+        }
+        // 黒い画面は、触れば閉じる（ロック画面に進む）。止めるの二度押しでは閉じない
+        final long from = SystemClock.elapsedRealtime();
+        root.setOnClickListener(black ? new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (SystemClock.elapsedRealtime() - from > 1500L) finish();
+            }
+        } : null);
+        root.setClickable(black);
+    }
+
+    // 鳴り終わったとき。ロック中は黒い画面を残し、使っている途中なら元の画面に戻る
+    private void close() {
+        if (dark) return;
+        if (!locked()) {
+            finish();
+            return;
+        }
+        look(true);
+        Log.i("ConTodo", "WAKE dark");
     }
 
     private final Runnable tick = new Runnable() {
@@ -3883,9 +3952,12 @@ public class WakeActivity extends Activity {
         public void run() {
             // 通知から止めたときや、時間切れのときも、この画面を閉じる
             if (!WakeService.ringing) {
-                finish();
+                close();
+                // 黒い画面の間も見張り、スヌーズで鳴り直したら元の画面に戻す
+                if (dark && !isFinishing()) h.postDelayed(this, 500);
                 return;
             }
+            if (dark) look(false);
             Calendar k = Calendar.getInstance();
             String now = Wake.clock(k.getTimeInMillis());
             if (!now.contentEquals(clock.getText())) {
@@ -3901,6 +3973,12 @@ public class WakeActivity extends Activity {
     @Override
     protected void onStart() {
         super.onStart();
+        h.removeCallbacks(tick);
+        // 画面が消えている間に鳴り終わっていたら、黒い画面は要らない
+        if (!WakeService.ringing) {
+            finish();
+            return;
+        }
         h.post(tick);
     }
 
@@ -3911,8 +3989,15 @@ public class WakeActivity extends Activity {
     }
 
     @Override
+    protected void onDestroy() {
+        unregisterReceiver(off);
+        super.onDestroy();
+    }
+
+    @Override
     public void onBackPressed() {
         // 寝ぼけて戻るを押しても、鳴ったまま画面だけ消えないようにする
+        if (dark) finish();
     }
 }
 """)
@@ -4326,6 +4411,15 @@ w(RES + "/values/styles.xml", r"""<?xml version="1.0" encoding="utf-8"?>
         <item name="android:statusBarColor">@color/app_bg</item>
         <item name="android:navigationBarColor">@color/app_bg</item>
         <item name="android:windowLightStatusBar">true</item>
+    </style>
+    <!-- 目覚まし。端末が明るいテーマでも、開く瞬間から黒にする -->
+    <style name="WakeTheme" parent="android:Theme.DeviceDefault.NoActionBar">
+        <item name="android:windowBackground">@android:color/black</item>
+        <item name="android:colorBackground">@android:color/black</item>
+        <item name="android:statusBarColor">@android:color/black</item>
+        <item name="android:navigationBarColor">@android:color/black</item>
+        <item name="android:windowAnimationStyle">@null</item>
+        <item name="android:windowDisablePreview">true</item>
     </style>
 </resources>
 """)
@@ -4918,11 +5012,14 @@ state() {
   adb exec-out screencap -p > shot-wake.png
   tap "スヌーズ"
   sleep 4; echo "=== snoozed ==="; state
+  adb exec-out screencap -p > shot-dark.png
   adb shell dumpsys notification --noredact | grep -E "android.title=|android.text=" | head -8
   adb shell input keyevent 223
   sleep 62; echo "=== ringing again ==="; state
   tap "止める"
   sleep 4; echo "=== stopped ==="; state
+  adb shell input keyevent 223; sleep 2; adb shell input keyevent 224; sleep 2
+  echo "=== screen on again (WakeActivity should be gone) ==="; state
   echo "=== while using another app ==="
   adb shell input keyevent 224; adb shell wm dismiss-keyguard; sleep 2
   adb shell am start -n app.contodo/.MainActivity --es selftest wake > /dev/null
