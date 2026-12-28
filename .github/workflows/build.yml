@@ -80,14 +80,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           files=""
-          for f in build.log emu.log crash.log detox.log wake.log shot-alarm.png shot-wake.png shot-wake2.png shot-dark.png shot-app.png shot-usage.png cal-a.png cal-b.png day-0.png day-1.png day-2.png day-3.png day-4.png day-5.png; do
+          for f in build.log emu.log crash.log detox.log wake.log shot-alarm.png shot-wake.png shot-wake2.png shot-dark.png shot-lock.png shot-app.png shot-usage.png cal-a.png cal-b.png day-0.png day-1.png day-2.png day-3.png day-4.png day-5.png; do
             if [ -f "$f" ]; then files="$files $f"; fi
           done
           gh release delete buildlog --yes --cleanup-tag || true
           gh release create buildlog $files --prerelease --title buildlog --notes "build log" || true
 
+      # 作業ブランチから手動で回したときは、試験だけで公開しない
       - name: publish apk
-        if: success()
+        if: success() && github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

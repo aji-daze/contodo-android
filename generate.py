@@ -5003,11 +5003,14 @@ state() {
   adb shell am start -n app.contodo/.MainActivity --es action alarm > /dev/null 2>&1
   sleep 12
   adb exec-out screencap -p > shot-alarm.png
+  # 本当にロックされた状態で試す（PINなしの試験機は、画面を消してもロックされない）
+  adb shell locksettings set-pin 1234
   echo "=== armed ==="
   adb shell am start -n app.contodo/.MainActivity --es selftest wake
   sleep 6; state
   adb shell input keyevent 223
   sleep 4; echo "=== screen off ==="; state
+  adb shell dumpsys window policy | grep -iE "showing=|mIsShowing|secure=" | head -5
   sleep 24; echo "=== ringing (locked) ==="; state
   adb exec-out screencap -p > shot-wake.png
   tap "スヌーズ"
@@ -5020,6 +5023,8 @@ state() {
   sleep 4; echo "=== stopped ==="; state
   adb shell input keyevent 223; sleep 2; adb shell input keyevent 224; sleep 2
   echo "=== screen on again (WakeActivity should be gone) ==="; state
+  adb exec-out screencap -p > shot-lock.png
+  adb shell locksettings clear --old 1234
   echo "=== while using another app ==="
   adb shell input keyevent 224; adb shell wm dismiss-keyguard; sleep 2
   adb shell am start -n app.contodo/.MainActivity --es selftest wake > /dev/null
